@@ -62,6 +62,8 @@ const SELECTION_SNAP_POINT_SOURCE_ID = "selection";
 
 // Source ids let us filter redundant snaplines only within one
 // selection-to-reference relationship, without mixing separate reference groups.
+// For example, "selection->rectA" may collapse to its outermost snaplines,
+// while "selection->rectB" still keeps its own independent snaplines.
 type SnapPoint = {
   point: GlobalPoint;
   type: SnapPointType;
@@ -342,6 +344,7 @@ const getElementsSnapPoints = (
   sourceId = SELECTION_SNAP_POINT_SOURCE_ID,
 ): SnapPoint[] => {
   const points = getElementsCorners(elements, elementsMap, options);
+  // getElementsCorners() appends the center point last unless omitCenter is set.
   const hasCenterPoint = !options.omitCenter && points.length > 0;
 
   return points.map((point, index) => ({
@@ -882,21 +885,21 @@ const dedupePoints = (points: GlobalPoint[]): GlobalPoint[] => {
   return Array.from(map.values());
 };
 
-type PointSnapLineMetadata = {
+type PointSnapLineMatch = {
   sourceKey: string;
   pointType: SnapPointType;
 };
 
 type PointSnapLineCandidate = PointSnapLine & {
-  metadata: PointSnapLineMetadata[];
+  matches: PointSnapLineMatch[];
 };
 
 type PointSnapLineBucket = {
   points: GlobalPoint[];
-  metadata: PointSnapLineMetadata[];
+  matches: PointSnapLineMatch[];
 };
 
-const getPointSnapLineMetadata = (snap: PointSnap): PointSnapLineMetadata => {
+const getPointSnapLineMatch = (snap: PointSnap): PointSnapLineMatch => {
   return {
     sourceKey: snap.sourceIds.join("->"),
     pointType: snap.pointTypes.every((pointType) => pointType === "center")
@@ -905,63 +908,93 @@ const getPointSnapLineMetadata = (snap: PointSnap): PointSnapLineMetadata => {
   };
 };
 
+const getOuterCoordinatesBySourceKey = (
+  snapLines: PointSnapLineCandidate[],
+  getCoordinate: (snapLine: PointSnapLine) => number,
+) => {
+  const outerCoordinates = new Map<string, number[]>();
+
+  for (const snapLine of snapLines) {
+    const coordinate = getCoordinate(snapLine);
+
+    for (const match of snapLine.matches) {
+      if (match.pointType === "center") {
+        continue;
+      }
+
+      const sourceCoordinates = outerCoordinates.get(match.sourceKey) ?? [];
+      sourceCoordinates.push(coordinate);
+      outerCoordinates.set(match.sourceKey, sourceCoordinates);
+    }
+  }
+
+  return outerCoordinates;
+};
+
+// A center snapline is redundant when outer snaplines from the same source pair
+// exist on both sides, because the outer lines already imply center alignment.
+const isRedundantCenterSnapLine = (
+  coordinate: number,
+  sourceOuterCoordinates: number[],
+) => {
+  const hasOuterBefore = sourceOuterCoordinates.some(
+    (outerCoordinate) => outerCoordinate < coordinate,
+  );
+  const hasOuterAfter = sourceOuterCoordinates.some(
+    (outerCoordinate) => outerCoordinate > coordinate,
+  );
+
+  return hasOuterBefore && hasOuterAfter;
+};
+
+// When more than two outer snaplines come from the same source pair, the inner
+// ones are redundant; the two extremes communicate the same shape alignment.
+const isRedundantOuterSnapLine = (
+  coordinate: number,
+  sourceOuterCoordinates: number[],
+) => {
+  if (sourceOuterCoordinates.length <= 2) {
+    return false;
+  }
+
+  const minCoordinate = Math.min(...sourceOuterCoordinates);
+  const maxCoordinate = Math.max(...sourceOuterCoordinates);
+
+  return coordinate !== minCoordinate && coordinate !== maxCoordinate;
+};
+
 const filterRedundantPointSnapLines = (
   snapLines: PointSnapLineCandidate[],
   getCoordinate: (snapLine: PointSnapLine) => number,
 ): PointSnapLine[] => {
   if (snapLines.length < 3) {
-    return snapLines.map(({ metadata, ...snapLine }) => snapLine);
+    return snapLines.map(({ matches, ...snapLine }) => snapLine);
   }
-
-  const outerCoordinates = new Map<string, number[]>();
 
   // Track outer-line coordinates per source pair. The same visual snapline can
   // be produced by multiple source pairs, so a line is removed only when every
   // pair represented by that line considers it redundant.
-  for (const snapLine of snapLines) {
-    const coordinate = getCoordinate(snapLine);
-
-    for (const metadata of snapLine.metadata) {
-      if (metadata.pointType === "center") {
-        continue;
-      }
-
-      const sourceCoordinates = outerCoordinates.get(metadata.sourceKey) ?? [];
-      sourceCoordinates.push(coordinate);
-      outerCoordinates.set(metadata.sourceKey, sourceCoordinates);
-    }
-  }
+  const outerCoordinatesBySourceKey = getOuterCoordinatesBySourceKey(
+    snapLines,
+    getCoordinate,
+  );
 
   return snapLines
     .filter((snapLine) => {
       const coordinate = getCoordinate(snapLine);
 
-      return snapLine.metadata.some((metadata) => {
+      return snapLine.matches.some((match) => {
         const sourceOuterCoordinates =
-          outerCoordinates.get(metadata.sourceKey) ?? [];
+          outerCoordinatesBySourceKey.get(match.sourceKey) ?? [];
 
-        if (metadata.pointType === "center") {
-          const hasOuterBefore = sourceOuterCoordinates.some(
-            (outerCoordinate) => outerCoordinate < coordinate,
-          );
-          const hasOuterAfter = sourceOuterCoordinates.some(
-            (outerCoordinate) => outerCoordinate > coordinate,
-          );
-
-          return !(hasOuterBefore && hasOuterAfter);
+        if (match.pointType === "center") {
+          return !isRedundantCenterSnapLine(coordinate, sourceOuterCoordinates);
         }
 
-        if (sourceOuterCoordinates.length <= 2) {
-          return true;
-        }
-
-        const minCoordinate = Math.min(...sourceOuterCoordinates);
-        const maxCoordinate = Math.max(...sourceOuterCoordinates);
-
-        return coordinate === minCoordinate || coordinate === maxCoordinate;
+        return !isRedundantOuterSnapLine(coordinate, sourceOuterCoordinates);
       });
     })
-    .map(({ metadata, ...snapLine }) => snapLine);
+    .map(({ matches, ...snapLine }) => snapLine);
 };
 
 const createPointSnapLines = (
@@ -977,14 +1010,14 @@ const createPointSnapLines = (
         // key = thisPoint.x
         const key = round(snap.points[0][0]);
         if (!snapsX[key]) {
-          snapsX[key] = { points: [], metadata: [] };
+          snapsX[key] = { points: [], matches: [] };
         }
         snapsX[key].points.push(
           ...snap.points.map((p) =>
             pointFrom<GlobalPoint>(round(p[0]), round(p[1])),
           ),
         );
-        snapsX[key].metadata.push(getPointSnapLineMetadata(snap));
+        snapsX[key].matches.push(getPointSnapLineMatch(snap));
       }
     }
   }
@@ -995,14 +1028,14 @@ const createPointSnapLines = (
         // key = thisPoint.y
         const key = round(snap.points[0][1]);
         if (!snapsY[key]) {
-          snapsY[key] = { points: [], metadata: [] };
+          snapsY[key] = { points: [], matches: [] };
         }
         snapsY[key].points.push(
           ...snap.points.map((p) =>
             pointFrom<GlobalPoint>(round(p[0]), round(p[1])),
           ),
         );
-        snapsY[key].metadata.push(getPointSnapLineMetadata(snap));
+        snapsY[key].matches.push(getPointSnapLineMatch(snap));
       }
     }
   }
@@ -1017,7 +1050,7 @@ const createPointSnapLines = (
           })
           .sort((a, b) => a[1] - b[1]),
       ),
-      metadata: snap.metadata,
+      matches: snap.matches,
     } as PointSnapLineCandidate;
   });
 
@@ -1031,7 +1064,7 @@ const createPointSnapLines = (
           })
           .sort((a, b) => a[0] - b[0]),
       ),
-      metadata: snap.metadata,
+      matches: snap.matches,
     } as PointSnapLineCandidate;
   });
 
