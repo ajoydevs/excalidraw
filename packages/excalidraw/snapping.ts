@@ -39,6 +39,10 @@ import type {
 } from "./types";
 
 const SNAP_DISTANCE = 8;
+// Keep snap candidates with effectively identical offsets together. This needs
+// to be wider than the 6-decimal rounding quantum to absorb JS floating-point
+// noise around values like 4 and 4.000001.
+const SNAP_OFFSET_TOLERANCE = 0.00001;
 // Point snaps can come from both nearby and distant references within snap
 // distance. If their visual distances have a large break, prefer the nearest
 // cluster before comparing offsets.
@@ -129,6 +133,9 @@ export type GapSnap = {
     | "side_top"
     | "side_bottom";
   gap: Gap;
+  // Extra equal-length gaps connected to `gap`. They are render-only hints for
+  // showing a full equal-spacing sequence; they do not affect snap offset.
+  equalSpacingReferenceGaps?: Gap[];
   offset: number;
 };
 
@@ -232,6 +239,17 @@ export const isSnappingEnabled = ({
 
 export const areRoughlyEqual = (a: number, b: number, precision = 0.01) => {
   return Math.abs(a - b) <= precision;
+};
+
+/**
+ * Keeps nearly identical snap offsets in the same winner set. This prevents
+ * snapline flicker when rounded geometry differs by a tiny floating-point tail.
+ */
+const isWithinSnapOffset = (offset: number, minOffset: number) => {
+  return (
+    Math.abs(offset) <= minOffset ||
+    areRoughlyEqual(Math.abs(offset), minOffset, SNAP_OFFSET_TOLERANCE)
+  );
 };
 
 export const getElementsCorners = (
@@ -564,7 +582,10 @@ const getGapSnaps = (
       const centerOffset = round(gapMidX - centerX);
       const gapIsLargerThanSelection = gap.length > maxX - minX;
 
-      if (gapIsLargerThanSelection && Math.abs(centerOffset) <= minOffset.x) {
+      if (
+        gapIsLargerThanSelection &&
+        isWithinSnapOffset(centerOffset, minOffset.x)
+      ) {
         if (Math.abs(centerOffset) < minOffset.x) {
           nearestSnapsX.length = 0;
         }
@@ -586,7 +607,7 @@ const getGapSnaps = (
       const distanceToEndElementX = minX - endMaxX;
       const sideOffsetRight = round(gap.length - distanceToEndElementX);
 
-      if (Math.abs(sideOffsetRight) <= minOffset.x) {
+      if (isWithinSnapOffset(sideOffsetRight, minOffset.x)) {
         if (Math.abs(sideOffsetRight) < minOffset.x) {
           nearestSnapsX.length = 0;
         }
@@ -596,6 +617,10 @@ const getGapSnaps = (
           type: "gap",
           direction: "side_right",
           gap,
+          equalSpacingReferenceGaps: getEqualSpacingReferenceGaps(
+            gap,
+            horizontalGaps,
+          ),
           offset: sideOffsetRight,
         };
         nearestSnapsX.push(snap);
@@ -607,7 +632,7 @@ const getGapSnaps = (
       const distanceToStartElementX = startMinX - maxX;
       const sideOffsetLeft = round(distanceToStartElementX - gap.length);
 
-      if (Math.abs(sideOffsetLeft) <= minOffset.x) {
+      if (isWithinSnapOffset(sideOffsetLeft, minOffset.x)) {
         if (Math.abs(sideOffsetLeft) < minOffset.x) {
           nearestSnapsX.length = 0;
         }
@@ -617,6 +642,10 @@ const getGapSnaps = (
           type: "gap",
           direction: "side_left",
           gap,
+          equalSpacingReferenceGaps: getEqualSpacingReferenceGaps(
+            gap,
+            horizontalGaps,
+          ),
           offset: sideOffsetLeft,
         };
         nearestSnapsX.push(snap);
@@ -633,7 +662,10 @@ const getGapSnaps = (
       const centerOffset = round(gapMidY - centerY);
       const gapIsLargerThanSelection = gap.length > maxY - minY;
 
-      if (gapIsLargerThanSelection && Math.abs(centerOffset) <= minOffset.y) {
+      if (
+        gapIsLargerThanSelection &&
+        isWithinSnapOffset(centerOffset, minOffset.y)
+      ) {
         if (Math.abs(centerOffset) < minOffset.y) {
           nearestSnapsY.length = 0;
         }
@@ -655,7 +687,7 @@ const getGapSnaps = (
       const distanceToStartElementY = startMinY - maxY;
       const sideOffsetTop = round(distanceToStartElementY - gap.length);
 
-      if (Math.abs(sideOffsetTop) <= minOffset.y) {
+      if (isWithinSnapOffset(sideOffsetTop, minOffset.y)) {
         if (Math.abs(sideOffsetTop) < minOffset.y) {
           nearestSnapsY.length = 0;
         }
@@ -665,6 +697,10 @@ const getGapSnaps = (
           type: "gap",
           direction: "side_top",
           gap,
+          equalSpacingReferenceGaps: getEqualSpacingReferenceGaps(
+            gap,
+            verticalGaps,
+          ),
           offset: sideOffsetTop,
         };
         nearestSnapsY.push(snap);
@@ -676,7 +712,7 @@ const getGapSnaps = (
       const distanceToEndElementY = round(minY - endMaxY);
       const sideOffsetBottom = gap.length - distanceToEndElementY;
 
-      if (Math.abs(sideOffsetBottom) <= minOffset.y) {
+      if (isWithinSnapOffset(sideOffsetBottom, minOffset.y)) {
         if (Math.abs(sideOffsetBottom) < minOffset.y) {
           nearestSnapsY.length = 0;
         }
@@ -686,6 +722,10 @@ const getGapSnaps = (
           type: "gap",
           direction: "side_bottom",
           gap,
+          equalSpacingReferenceGaps: getEqualSpacingReferenceGaps(
+            gap,
+            verticalGaps,
+          ),
           offset: sideOffsetBottom,
         };
         nearestSnapsY.push(snap);
@@ -693,6 +733,58 @@ const getGapSnaps = (
       }
     }
   }
+};
+
+const getBoundsIdentityKey = (bounds: Bounds) => {
+  return bounds.map((bound) => round(bound)).join(",");
+};
+
+/**
+ * Finds the equal-spacing reference gap chain connected to the winning gap.
+ * These extra gaps do not affect snapping; they only let rendering show the
+ * full visual rhythm, such as B-C, C-D, D-E.
+ */
+const getEqualSpacingReferenceGaps = (referenceGap: Gap, gaps: Gap[]) => {
+  const equalLengthOverlappingGaps = gaps.filter((gap) => {
+    return (
+      areRoughlyEqual(gap.length, referenceGap.length) &&
+      rangesOverlap(gap.overlap, referenceGap.overlap)
+    );
+  });
+  const equalSpacingGaps = new Set<Gap>();
+  const gapsToVisit = [referenceGap];
+
+  while (gapsToVisit.length > 0) {
+    const gap = gapsToVisit.shift()!;
+    const startKey = getBoundsIdentityKey(gap.startBounds);
+    const endKey = getBoundsIdentityKey(gap.endBounds);
+
+    if (equalSpacingGaps.has(gap)) {
+      continue;
+    }
+
+    equalSpacingGaps.add(gap);
+
+    for (const candidate of equalLengthOverlappingGaps) {
+      if (equalSpacingGaps.has(candidate)) {
+        continue;
+      }
+
+      const candidateStartKey = getBoundsIdentityKey(candidate.startBounds);
+      const candidateEndKey = getBoundsIdentityKey(candidate.endBounds);
+      const sharesElement =
+        startKey === candidateStartKey ||
+        startKey === candidateEndKey ||
+        endKey === candidateStartKey ||
+        endKey === candidateEndKey;
+
+      if (sharesElement) {
+        gapsToVisit.push(candidate);
+      }
+    }
+  }
+
+  return Array.from(equalSpacingGaps);
 };
 
 /**
@@ -757,14 +849,22 @@ const filterPointSnapsToNearestCluster = (
   const minOffset = Math.min(
     ...nearestOffsetGroups.map(({ offset }) => Math.abs(offset)),
   );
-  const selectedOffsets = new Set(
-    nearestOffsetGroups
-      .filter(({ offset }) => Math.abs(offset) === minOffset)
-      .map(({ offset }) => offset),
-  );
+  const selectedOffsets = nearestOffsetGroups
+    .filter(({ offset }) =>
+      areRoughlyEqual(Math.abs(offset), minOffset, SNAP_OFFSET_TOLERANCE),
+    )
+    .map(({ offset }) => offset);
 
   for (const offsetSnaps of snapsByOffset.values()) {
-    if (!selectedOffsets.has(round(offsetSnaps[0].offset))) {
+    if (
+      !selectedOffsets.some((offset) =>
+        areRoughlyEqual(
+          round(offsetSnaps[0].offset),
+          offset,
+          SNAP_OFFSET_TOLERANCE,
+        ),
+      )
+    ) {
       continue;
     }
 
@@ -864,7 +964,7 @@ const getPointSnaps = (
         const offsetX = otherSnapPoint.point[0] - thisSnapPoint.point[0];
         const offsetY = otherSnapPoint.point[1] - thisSnapPoint.point[1];
 
-        if (Math.abs(offsetX) <= minOffset.x) {
+        if (isWithinSnapOffset(offsetX, minOffset.x)) {
           nearestSnapsX.push({
             type: "point",
             points: [thisSnapPoint.point, otherSnapPoint.point],
@@ -877,7 +977,7 @@ const getPointSnaps = (
           });
         }
 
-        if (Math.abs(offsetY) <= minOffset.y) {
+        if (isWithinSnapOffset(offsetY, minOffset.y)) {
           nearestSnapsY.push({
             type: "point",
             points: [thisSnapPoint.point, otherSnapPoint.point],
@@ -1272,6 +1372,46 @@ const dedupeGapSnapLines = (gapSnapLines: GapSnapLine[]) => {
   return Array.from(map.values());
 };
 
+/**
+ * Adds render-only equal-spacing hints for horizontal side gaps.
+ */
+const addHorizontalEqualSpacingGapLines = (
+  gapSnapLines: GapSnapLine[],
+  gaps: Gap[],
+  y: number,
+) => {
+  for (const gap of gaps) {
+    gapSnapLines.push({
+      type: "gap",
+      direction: "horizontal",
+      points: [
+        pointFrom(gap.startSide[0][0], y),
+        pointFrom(gap.endSide[0][0], y),
+      ],
+    });
+  }
+};
+
+/**
+ * Adds render-only equal-spacing hints for vertical side gaps.
+ */
+const addVerticalEqualSpacingGapLines = (
+  gapSnapLines: GapSnapLine[],
+  gaps: Gap[],
+  x: number,
+) => {
+  for (const gap of gaps) {
+    gapSnapLines.push({
+      type: "gap",
+      direction: "vertical",
+      points: [
+        pointFrom(x, gap.startSide[0][1]),
+        pointFrom(x, gap.endSide[0][1]),
+      ],
+    });
+  }
+};
+
 const createGapSnapLines = (
   selectedElements: ExcalidrawElement[],
   dragOffset: Vector2D,
@@ -1375,6 +1515,12 @@ const createGapSnapLines = (
               points: [pointFrom(endMaxX, gapLineY), pointFrom(minX, gapLineY)],
             },
           );
+
+          addHorizontalEqualSpacingGapLines(
+            gapSnapLines,
+            gapSnap.equalSpacingReferenceGaps ?? [],
+            gapLineY,
+          );
         }
         break;
       }
@@ -1400,6 +1546,12 @@ const createGapSnapLines = (
                 pointFrom(endMinX, gapLineY),
               ],
             },
+          );
+
+          addHorizontalEqualSpacingGapLines(
+            gapSnapLines,
+            gapSnap.equalSpacingReferenceGaps ?? [],
+            gapLineY,
           );
         }
         break;
@@ -1427,6 +1579,12 @@ const createGapSnapLines = (
               ],
             },
           );
+
+          addVerticalEqualSpacingGapLines(
+            gapSnapLines,
+            gapSnap.equalSpacingReferenceGaps ?? [],
+            gapLineX,
+          );
         }
         break;
       }
@@ -1449,6 +1607,12 @@ const createGapSnapLines = (
               direction: "vertical",
               points: [pointFrom(gapLineX, endMaxY), pointFrom(gapLineX, minY)],
             },
+          );
+
+          addVerticalEqualSpacingGapLines(
+            gapSnapLines,
+            gapSnap.equalSpacingReferenceGaps ?? [],
+            gapLineX,
           );
         }
         break;
