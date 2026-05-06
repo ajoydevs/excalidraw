@@ -11,6 +11,7 @@ import type { ExcalidrawElement } from "@excalidraw/element/types";
 import { getDefaultAppState } from "../appState";
 import {
   getElementsCorners,
+  getVisibleGaps,
   getReferenceSnapPoints,
   SnapCache,
   snapDraggedElements,
@@ -290,6 +291,57 @@ describe("snapping", () => {
         referenceSnapPointKeys.has(pointKey),
       ),
     ).toBe(false);
+  });
+
+  it("does not use frame children as visible gap references when snapping outside elements", () => {
+    const frame = API.createElement({
+      type: "frame",
+      id: "frame",
+      x: 0,
+      y: 0,
+      width: 500,
+      height: 300,
+    });
+    const frameChildA = API.createElement({
+      type: "rectangle",
+      id: "frameChildA",
+      x: 50,
+      y: 50,
+      width: 100,
+      height: 100,
+      frameId: frame.id,
+    });
+    const frameChildB = API.createElement({
+      type: "rectangle",
+      id: "frameChildB",
+      x: 250,
+      y: 50,
+      width: 100,
+      height: 100,
+      frameId: frame.id,
+    });
+    const selected = API.createElement({
+      type: "rectangle",
+      id: "selected",
+      x: 700,
+      y: 50,
+      width: 100,
+      height: 100,
+    });
+    const elements = [frame, frameChildA, frameChildB, selected];
+    const app = createSnappingApp({
+      selectedElementIds: { [selected.id]: true },
+    });
+
+    const visibleGaps = getVisibleGaps(
+      elements,
+      [selected],
+      app.state,
+      arrayToMap(elements),
+    );
+
+    expect(visibleGaps.horizontalGaps).toHaveLength(0);
+    expect(visibleGaps.verticalGaps).toHaveLength(0);
   });
 
   it("filters center and inner outer point snaplines for the same reference", () => {
@@ -701,6 +753,166 @@ describe("snapping", () => {
           startSide: [pointFrom(500, 0), pointFrom(500, 100)],
           endSide: [pointFrom(600, 0), pointFrom(600, 100)],
           overlap: rangeInclusive(0, 100),
+          length: 100,
+        },
+      ],
+      verticalGaps: [],
+    });
+
+    const { snapLines } = snapDraggedElements(
+      elements,
+      { x: 0, y: 0 },
+      app,
+      NO_MODIFIER_KEYS,
+      arrayToMap(elements),
+    );
+
+    expect(getHorizontalGapSnapLines(snapLines)).toHaveLength(3);
+  });
+
+  it("renders connected equal-length vertical reference gap snaplines", () => {
+    const selected = API.createElement({
+      type: "rectangle",
+      id: "selected",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+    });
+    const elements = [selected];
+    const app = createSnappingApp({
+      selectedElementIds: { [selected.id]: true },
+    });
+    const boundsB = [0, 200, 100, 300] as const;
+    const boundsC = [0, 400, 100, 500] as const;
+    const boundsD = [0, 600, 100, 700] as const;
+
+    SnapCache.setVisibleGaps({
+      horizontalGaps: [],
+      verticalGaps: [
+        {
+          startBounds: [...boundsB],
+          endBounds: [...boundsC],
+          startSide: [pointFrom(0, 300), pointFrom(100, 300)],
+          endSide: [pointFrom(0, 400), pointFrom(100, 400)],
+          overlap: rangeInclusive(0, 100),
+          length: 100,
+        },
+        {
+          startBounds: [...boundsC],
+          endBounds: [...boundsD],
+          startSide: [pointFrom(0, 500), pointFrom(100, 500)],
+          endSide: [pointFrom(0, 600), pointFrom(100, 600)],
+          overlap: rangeInclusive(0, 100),
+          length: 100,
+        },
+      ],
+    });
+
+    const { snapLines } = snapDraggedElements(
+      elements,
+      { x: 0, y: 0 },
+      app,
+      NO_MODIFIER_KEYS,
+      arrayToMap(elements),
+    );
+
+    expect(getVerticalGapSnapLines(snapLines)).toHaveLength(3);
+  });
+
+  it("does not render disconnected same-length reference gap snaplines", () => {
+    const selected = API.createElement({
+      type: "rectangle",
+      id: "selected",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+    });
+    const elements = [selected];
+    const app = createSnappingApp({
+      selectedElementIds: { [selected.id]: true },
+    });
+    const boundsB = [200, 0, 300, 100] as const;
+    const boundsC = [400, 0, 500, 100] as const;
+    const boundsD = [600, 0, 700, 100] as const;
+    const boundsUnrelatedA = [1000, 0, 1100, 100] as const;
+    const boundsUnrelatedB = [1200, 0, 1300, 100] as const;
+
+    SnapCache.setVisibleGaps({
+      horizontalGaps: [
+        {
+          startBounds: [...boundsB],
+          endBounds: [...boundsC],
+          startSide: [pointFrom(300, 0), pointFrom(300, 100)],
+          endSide: [pointFrom(400, 0), pointFrom(400, 100)],
+          overlap: rangeInclusive(0, 100),
+          length: 100,
+        },
+        {
+          startBounds: [...boundsC],
+          endBounds: [...boundsD],
+          startSide: [pointFrom(500, 0), pointFrom(500, 100)],
+          endSide: [pointFrom(600, 0), pointFrom(600, 100)],
+          overlap: rangeInclusive(0, 100),
+          length: 100,
+        },
+        {
+          startBounds: [...boundsUnrelatedA],
+          endBounds: [...boundsUnrelatedB],
+          startSide: [pointFrom(1100, 0), pointFrom(1100, 100)],
+          endSide: [pointFrom(1200, 0), pointFrom(1200, 100)],
+          overlap: rangeInclusive(0, 100),
+          length: 100,
+        },
+      ],
+      verticalGaps: [],
+    });
+
+    const { snapLines } = snapDraggedElements(
+      elements,
+      { x: 0, y: 0 },
+      app,
+      NO_MODIFIER_KEYS,
+      arrayToMap(elements),
+    );
+
+    expect(getHorizontalGapSnapLines(snapLines)).toHaveLength(3);
+  });
+
+  it("renders connected equal-length reference gap snaplines with loose overlap", () => {
+    const selected = API.createElement({
+      type: "rectangle",
+      id: "selected",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+    });
+    const elements = [selected];
+    const app = createSnappingApp({
+      selectedElementIds: { [selected.id]: true },
+    });
+    const boundsB = [200, 0, 300, 100] as const;
+    const boundsC = [400, 0, 500, 100] as const;
+    const boundsD = [600, 20, 700, 120] as const;
+
+    SnapCache.setVisibleGaps({
+      horizontalGaps: [
+        {
+          startBounds: [...boundsB],
+          endBounds: [...boundsC],
+          startSide: [pointFrom(300, 0), pointFrom(300, 100)],
+          endSide: [pointFrom(400, 0), pointFrom(400, 100)],
+          overlap: rangeInclusive(0, 100),
+          length: 100,
+        },
+        {
+          startBounds: [...boundsC],
+          endBounds: [...boundsD],
+          startSide: [pointFrom(500, 0), pointFrom(500, 100)],
+          endSide: [pointFrom(600, 20), pointFrom(600, 120)],
+          overlap: rangeInclusive(20, 100),
           length: 100,
         },
       ],
